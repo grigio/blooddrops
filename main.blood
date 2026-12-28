@@ -1,0 +1,205 @@
+// Crimson Rain development server.
+//
+// A tiny static file server for the browser client in web/. It only answers
+// GET/HEAD for a fixed table of routes, so nothing outside web/ can be read.
+//
+//   blood run .                 -> http://localhost:8080/
+//   blood run . -- 9000         -> http://localhost:9000/
+//   PORT=9000 blood run .       -> http://localhost:9000/
+
+namespace blooddrops_bench
+
+const WEB_ROOT: str = "web/"
+const DEFAULT_PORT: u16 = 8080
+const MAX_ASSET_BYTES: u64 = 67108864
+
+const MIME_HTML: str = "text/html; charset=utf-8"
+const MIME_CSS: str = "text/css; charset=utf-8"
+const MIME_JS: str = "text/javascript; charset=utf-8"
+const MIME_WASM: str = "application/wasm"
+const MIME_FONT: str = "font/woff2"
+const MIME_TEXT: str = "text/plain; charset=utf-8"
+
+/// Maps URL paths to files under web/. Nothing outside this table is served.
+pub fn asset_for(route: str) -> Option<(str, str)> {
+    if route == "/" || route == "/index.html" {
+        .Some(("index.html", MIME_HTML))
+    } else if route == "/style.css" {
+        .Some(("style.css", MIME_CSS))
+    } else if route == "/app.js" {
+        .Some(("app.js", MIME_JS))
+    } else if route == "/sim.wasm" {
+        .Some(("sim.wasm", MIME_WASM))
+    } else if route == "/fonts/instrument-serif.woff2" {
+        .Some(("fonts/instrument-serif.woff2", MIME_FONT))
+    } else if route == "/fonts/instrument-serif-italic.woff2" {
+        .Some(("fonts/instrument-serif-italic.woff2", MIME_FONT))
+    } else if route == "/fonts/manrope.woff2" {
+        .Some(("fonts/manrope.woff2", MIME_FONT))
+    } else if route == "/fonts/jetbrains-mono.woff2" {
+        .Some(("fonts/jetbrains-mono.woff2", MIME_FONT))
+    } else {
+        .None
+    }
+}
+
+/// First request line -> (method, path without query). Empty strings if malformed.
+pub fn parse_request(raw: str) -> (str, str) {
+    let lines = raw.split("\r\n")
+    if lines.len() == 0 {
+        return ("", "")
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 {
+        return ("", "")
+    }
+    let method = parts[0].clone()
+    let target = parts[1]
+    let pieces = target.split("?")
+    let route = if pieces.len() > 0 { pieces[0].clone() } else { target.clone() }
+    (method, route)
+}
+
+fn status_text(code: u16) -> str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    }
+}
+
+pub fn response_head(code: u16, mime: str, len: u64) -> str {
+    "HTTP/1.1 $code ${status_text(code)}\r\nContent-Type: $mime\r\nContent-Length: $len\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+}
+
+fn respond(
+    client: std.os.Fd,
+    code: u16,
+    mime: str,
+    body: [u8],
+    head_only: bool,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(160 + body.len())
+    out.push_str(response_head(code, mime, body.len()))
+    if !head_only {
+        out.push_bytes(body)
+    }
+    std.sys.Net.send(client, out.view_of())?
+}
+
+fn read_asset(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_regular_bounded(path, MAX_ASSET_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Serves one request on `client`; the caller closes the socket after this returns.
+pub fn handle_connection(client: std.os.Fd) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let _ = std.sys.Net.recv_upto(client, mut rx, 8192)?
+    let raw = std.text.from_utf8_lossy(rx.view_of())
+    let (method, route) = parse_request(raw)
+
+    if method.is_empty() {
+        respond(client, 400, MIME_TEXT, b"Bad request\n", false)?
+        return
+    }
+    let head_only = method == "HEAD"
+    if method != "GET" && !head_only {
+        respond(client, 405, MIME_TEXT, b"Method not allowed\n", false)?
+        return
+    }
+    if route == "/favicon.ico" {
+        respond(client, 204, "image/x-icon", b"", head_only)?
+        return
+    }
+
+    match asset_for(route) {
+        .Some((file, mime)) => {
+            let path = "$WEB_ROOT$file"
+            match read_asset(path) {
+                .Some(body) => respond(client, 200, mime, body.view_of(), head_only)?,
+                .None => respond(client, 404, MIME_TEXT, b"Not found\n", head_only)?,
+            }
+        },
+        .None => respond(client, 404, MIME_TEXT, b"Not found\n", head_only)?,
+    }
+}
+
+/// Port from the first CLI argument, else PORT, else 8080. Invalid values fall back to 8080.
+pub fn resolve_port(arg: Option<str>, env: Option<str>) -> u16 {
+    let text = arg ?? env ?? "8080"
+    std.num.parse_u16(text.trim()) ?? DEFAULT_PORT
+}
+
+/// Blocks forever, serving one connection at a time. A failed client drops only that connection.
+pub fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = try {
+            handle_connection(client)?
+        } catch {
+            _ => std.sys.Stdio.write_err_bytes("Crimson Rain: connection dropped\n") ?? (),
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    // CLI arguments start at index 0; `blood run . -- 8000` delivers "8000" there.
+    let port = resolve_port(std.sys.Env.arg(0), std.sys.Env.var("PORT"))
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out("Crimson Rain\n  http://localhost:$port/\n  serving web/  (Ctrl+C to stop)\n")?
+        serve(listener)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_err_bytes("Crimson Rain: could not listen or serve (is the port already in use?)\n") ?? ()
+            1
+        },
+    }
+}
+
+test "routes map to known assets only" {
+    assert asset_for("/") == .Some(("index.html", MIME_HTML))
+    assert asset_for("/app.js") == .Some(("app.js", MIME_JS))
+    assert asset_for("/sim.wasm") == .Some(("sim.wasm", MIME_WASM))
+    assert asset_for("/../package.blood") == .None
+    assert asset_for("/fonts/manrope.woff2") == .Some(("fonts/manrope.woff2", MIME_FONT))
+    assert asset_for("/fonts/unknown.woff2") == .None
+}
+
+test "request line parsing strips query strings" {
+    let (m, r) = parse_request("GET /style.css?v=2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert m == "GET"
+    assert r == "/style.css"
+    let (m2, r2) = parse_request("POST /x HTTP/1.1\r\n\r\n")
+    assert m2 == "POST"
+    assert r2 == "/x"
+    let (m3, r3) = parse_request("garbage")
+    assert m3 == ""
+    assert r3 == ""
+}
+
+test "response head carries status, type and length" {
+    let head = response_head(200, MIME_WASM, 17423)
+    assert head.starts_with("HTTP/1.1 200 OK\r\n")
+    assert head.contains("Content-Type: application/wasm\r\n")
+    assert head.contains("Content-Length: 17423\r\n")
+    assert head.contains("Connection: close\r\n")
+    assert !head.contains("\n\n") || head.ends_with("\r\n\r\n")
+}
+
+test "port resolution prefers argument then environment" {
+    assert resolve_port(.Some("9001"), .Some("9002")) == 9001
+    assert resolve_port(.None, .Some("9002")) == 9002
+    assert resolve_port(.None, .None) == 8080
+    assert resolve_port(.Some("nope"), .None) == 8080
+}

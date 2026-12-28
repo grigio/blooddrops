@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070405">
+  <meta name="description" content="Crimson Rain: an interactive 3D pool where thousands of red drops fall, strike and ripple in real time.">
+  <title>Crimson Rain · Blood Drop Bench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23ff2d3f' d='M16 2C12 9 5 15 5 21a11 11 0 0 0 22 0c0-6-7-12-11-19Z'/%3E%3C/svg%3E">
+  <link rel="preload" href="fonts/instrument-serif.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/instrument-serif-italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="stage" id="stage">
+    <canvas id="scene" aria-label="Interactive 3D scene: crimson drops fall into a dark liquid pool. Drag to rotate the view, click the pool to release a large drop."></canvas>
+
+    <div class="ui" id="ui">
+      <header class="topbar">
+        <div class="brand" aria-label="Crimson Rain, Drop Bench 01">
+          <svg class="brand-drop" viewBox="0 0 32 32" aria-hidden="true">
+            <defs>
+              <linearGradient id="dropGrad" x1="8" y1="3" x2="24" y2="29" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#ff7a72"/>
+                <stop offset=".45" stop-color="#ff2d3f"/>
+                <stop offset="1" stop-color="#8c0b1a"/>
+              </linearGradient>
+            </defs>
+            <path d="M16 2.5C12.2 9.2 5.5 14.9 5.5 20.8a10.5 10.5 0 0 0 21 0C26.5 14.9 19.8 9.2 16 2.5Z" fill="url(#dropGrad)"/>
+            <path d="M11.2 21.3c.4 2.6 2 4.3 4.2 4.7" fill="none" stroke="rgba(255,255,255,.72)" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <span class="brand-name">CRIMSON <em>RAIN</em></span>
+          <span class="brand-rule" aria-hidden="true"></span>
+          <span class="brand-sub">DROP BENCH · 01</span>
+        </div>
+        <div class="top-right">
+          <span class="live-chip"><span class="live-dot"></span>LIVE SIMULATION</span>
+        </div>
+      </header>
+
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>KINETIC FLUID STUDY</p>
+        <h1 id="hero-title">Crimson<br><em>downpour.</em></h1>
+        <p class="lede">A dark pool, suspended in orbit. Every drop falls, strikes, and blooms into ripples.</p>
+      </section>
+
+      <aside class="panel telemetry" aria-label="Frame rate and simulation telemetry">
+        <div class="panel-head">
+          <span class="panel-kicker">FRAME TELEMETRY</span>
+          <div class="fps-mode" role="group" aria-label="Frame rate mode">
+            <button type="button" class="mode-btn" data-mode="vsync" aria-pressed="false" title="Cap frames to the display refresh rate (V key)">VSYNC</button>
+            <button type="button" class="mode-btn is-active" data-mode="max" aria-pressed="true" title="Uncapped: render without waiting for the display, to measure real throughput (V key)">UNCAPPED</button>
+          </div>
+        </div>
+
+        <div class="fps-row">
+          <div class="fps-main">
+            <span id="fps-value">60</span>
+            <span class="fps-unit">FPS</span>
+          </div>
+          <div class="fps-side">
+            <div><span class="k">FRAME</span><span class="v"><b id="frame-ms">16.7</b> ms</span></div>
+            <div><span class="k">1% LOW</span><span class="v"><b id="low-fps">60</b> fps</span></div>
+            <div><span class="k">SIM</span><span class="v"><b id="sim-ms">0.03</b> ms</span></div>
+          </div>
+        </div>
+
+        <div class="chart-wrap">
+          <div class="chart-meta"><span>FPS HISTORY</span><span id="chart-window">LAST 4 S</span></div>
+          <canvas id="fps-chart" aria-label="Live FPS history chart over the last few seconds"></canvas>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat"><span class="k">FALLING</span><span class="v" id="stat-falling">0</span></div>
+          <div class="stat"><span class="k">SPLASH DROPS</span><span class="v" id="stat-splash">0</span></div>
+          <div class="stat"><span class="k">IMPACTS</span><span class="v" id="stat-impacts">0</span></div>
+        </div>
+      </aside>
+
+      <section class="panel controls" aria-label="Flow rate controls">
+        <div class="controls-head">
+          <div class="controls-title">
+            <span class="panel-kicker">FLOW RATE</span>
+            <div class="rate-readout"><span id="rate-number">10,000</span><span class="rate-unit">drops / min</span></div>
+          </div>
+          <div class="rate-per-sec"><span id="rate-per-sec">167</span><small>per second</small></div>
+        </div>
+
+        <div class="rate-tabs" role="group" aria-label="Choose drops per minute">
+          <button type="button" class="rate-btn" data-rate="0" aria-pressed="false">
+            <span class="rate-btn-top"><span class="rate-big">1K</span><span class="rate-dot" aria-hidden="true"></span></span>
+            <span class="rate-sub">1,000 / min</span>
+            <span class="rate-tag">Drizzle</span>
+          </button>
+          <button type="button" class="rate-btn is-active" data-rate="1" aria-pressed="true">
+            <span class="rate-btn-top"><span class="rate-big">10K</span><span class="rate-dot" aria-hidden="true"></span></span>
+            <span class="rate-sub">10,000 / min</span>
+            <span class="rate-tag">Downpour</span>
+          </button>
+          <button type="button" class="rate-btn" data-rate="2" aria-pressed="false">
+            <span class="rate-btn-top"><span class="rate-big">25K</span><span class="rate-dot" aria-hidden="true"></span></span>
+            <span class="rate-sub">25,000 / min</span>
+            <span class="rate-tag">Tempest</span>
+          </button>
+        </div>
+
+        <div class="controls-foot">
+          <span class="keys" aria-hidden="true"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></span>
+          <span>Switch flow rate</span>
+          <span class="controls-foot-sep" aria-hidden="true"></span>
+          <span class="controls-foot-rule">Drag to orbit · Click the pool to drop</span>
+        </div>
+      </section>
+
+      <div class="hint-bar" aria-hidden="true">
+        <span class="hint-item">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5" y="2.5" width="10" height="15" rx="5"/><path d="M10 5.5v3.2"/></svg>
+          <span><b>DRAG</b> to orbit</span>
+        </span>
+        <span class="hint-sep"></span>
+        <span class="hint-item">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.2"/><circle cx="10" cy="10" r="1.4" class="fill"/><path d="M10 1.8v3M10 15.2v3M1.8 10h3M15.2 10h3"/></svg>
+          <span><b>CLICK POOL</b> to drop</span>
+        </span>
+      </div>
+
+      <div class="toast" id="toast" role="status" aria-live="polite">
+        <span class="toast-drop" aria-hidden="true"></span>
+        <span>DROP RELEASED</span>
+      </div>
+    </div>
+
+    <div class="loader" id="loader" aria-live="polite">
+      <div class="loader-inner">
+        <svg class="loader-drop" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M16 3C12.4 9.4 6.2 14.8 6.2 20.5a9.8 9.8 0 0 0 19.6 0C25.8 14.8 19.6 9.4 16 3Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        <span>Preparing the downpour</span>
+      </div>
+    </div>
+
+    <div class="fatal" id="fatal" hidden>
+      <div class="fatal-card">
+        <span class="panel-kicker">RENDERER OFFLINE</span>
+        <h2>The pool could not be drawn.</h2>
+        <p id="fatal-message">This scene needs WebGL 2 and WebAssembly. Try a current desktop browser with hardware acceleration enabled.</p>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

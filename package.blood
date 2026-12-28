@@ -1,0 +1,14 @@
+Package {
+    name: "blooddrops_bench"
+    version: "0.1.0"
+    entry: "blooddrops_bench.main"
+    ffi: Ffi {
+        symbols: [
+            "sim_state_size",
+            "sim_init",
+            "sim_set_rate",
+            "sim_spawn",
+            "sim_step"
+        ]
+    }
+}

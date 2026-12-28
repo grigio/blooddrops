@@ -1,0 +1,716 @@
+// Crimson Rain simulation engine.
+//
+// Everything physical lives here and compiles to WebAssembly:
+//   * falling drops (ballistic particles that burst on the liquid surface)
+//   * splash droplets (ballistic crown + jet particles that seed tiny ripples)
+//   * splash sheets: short-lived crown films and rebound jets, drawn as liquid
+//   * a damped 2D wave field (height + glow energy) rendered as the liquid surface
+//
+// The browser only draws the buffers this module writes.
+
+namespace blooddrops_bench.sim
+
+const GRID: u64 = 128
+const CELLS: u64 = 16384
+
+const POOL_R: f32 = 3.25
+const GRAVITY: f32 = 11.0
+const SPLASH_G: f32 = 10.2
+const WAVE_C2: f32 = 0.21
+const WAVE_DAMP: f32 = 0.994
+const TAU: f32 = 6.283185307179586
+
+const MAX_DROPS: u32 = 1024
+const MAX_SPLASH: u32 = 3072
+const MAX_CROWNS: u32 = 256
+const MAX_JETS: u32 = 128
+
+const DROP_STRIDE: u64 = 8
+const SPLASH_STRIDE: u64 = 8
+const CROWN_STRIDE: u64 = 8
+const JET_STRIDE: u64 = 8
+const TEX_STRIDE: u64 = 2
+
+// All simulation state is a flat, C-compatible block so JavaScript only ever
+// passes an opaque pointer back into the exported functions.
+@repr(C)
+pub struct Sim {
+    rng: u64
+    phase: u32
+    rate_index: u32
+    rate_dpm: f32
+    spawn_acc: f32
+    time: f32
+    pad0: f32
+    drop_count: u32
+    splash_count: u32
+    crown_count: u32
+    jet_count: u32
+    total_spawned: u64
+    total_impacts: u64
+    manual_hits: u64
+    wave: [f32; 32768]
+    energy: [f32; 16384]
+    drop_x: [f32; 1024]
+    drop_y: [f32; 1024]
+    drop_z: [f32; 1024]
+    drop_vy: [f32; 1024]
+    drop_r: [f32; 1024]
+    drop_seed: [f32; 1024]
+    drop_mode: [f32; 1024]
+    splash_x: [f32; 3072]
+    splash_y: [f32; 3072]
+    splash_z: [f32; 3072]
+    splash_vx: [f32; 3072]
+    splash_vy: [f32; 3072]
+    splash_vz: [f32; 3072]
+    splash_size: [f32; 3072]
+    splash_age: [f32; 3072]
+    splash_life: [f32; 3072]
+    splash_flag: [f32; 3072]
+    crown_x: [f32; 256]
+    crown_z: [f32; 256]
+    crown_age: [f32; 256]
+    crown_life: [f32; 256]
+    crown_r: [f32; 256]
+    crown_h: [f32; 256]
+    crown_seed: [f32; 256]
+    crown_mode: [f32; 256]
+    jet_x: [f32; 128]
+    jet_z: [f32; 128]
+    jet_age: [f32; 128]
+    jet_life: [f32; 128]
+    jet_r: [f32; 128]
+    jet_h: [f32; 128]
+    jet_seed: [f32; 128]
+    jet_mode: [f32; 128]
+}
+
+fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn absdiff(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+/// Drops per minute for a rate button (0 = 1k, 1 = 10k, 2 = 25k).
+pub fn rate_for_index(index: u32) -> u64 {
+    match index {
+        0 => 1000,
+        2 => 25000,
+        _ => 10000,
+    }
+}
+
+@overflow(wrap)
+fn next_rand(mut s: Sim) -> u64 {
+    let x = s.rng
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    s.rng = x
+    x * 2685821657736338717
+}
+
+fn rand01(mut s: Sim) -> f32 {
+    let bits = next_rand(mut s) >> 40
+    bits.to_f32() * 5.960464477539063e-8
+}
+
+fn add_ripple(mut s: Sim, x: f32, z: f32, amp: f32, sigma: f32, glow: f32) {
+    let fx = (x / POOL_R * 0.5 + 0.5) * GRID.to_f32() - 0.5
+    let fz = (z / POOL_R * 0.5 + 0.5) * GRID.to_f32() - 0.5
+    let cx = clampf(fx, 1.0, (GRID - 2).to_f32()).round().to_u64()
+    let cz = clampf(fz, 1.0, (GRID - 2).to_f32()).round().to_u64()
+    let rad = clampf(sigma * 3.0, 1.0, 9.0).ceil().to_u64()
+    let cur = s.phase.to_u64() * CELLS
+    let oth = (1 - s.phase.to_u64()) * CELLS
+    let inv2s2 = 0.5 / (sigma * sigma)
+
+    let dy = 0
+    while dy <= rad * 2 {
+        let gy = cz + dy
+        let ddy = absdiff(gy, cz)
+        if gy >= 1 && gy < GRID - 1 {
+            let dx = 0
+            while dx <= rad * 2 {
+                let gx = cx + dx
+                let ddx = absdiff(gx, cx)
+                if gx >= 1 && gx < GRID - 1 {
+                    let d2 = (ddx * ddx + ddy * ddy).to_f32()
+                    // Crater kernel: a dip at the centre ringed by a raised lip.
+                    // The lip carries most of the energy, so propagating rings
+                    // stay crisp instead of turning into one slow swell.
+                    let q = d2 * inv2s2
+                    let g = (-q).exp()
+                    let w = (1.0 - 0.85 * q) * g
+                    if g > 0.012 {
+                        let idx = gy * GRID + gx
+                        let kick = amp * w
+                        let a = s.wave[cur + idx] + kick
+                        let b = s.wave[oth + idx] + kick * 0.55
+                        if a > 2.0 { a = 2.0 } else if a < -2.0 { a = -2.0 }
+                        if b > 2.0 { b = 2.0 } else if b < -2.0 { b = -2.0 }
+                        s.wave[cur + idx] = a
+                        s.wave[oth + idx] = b
+                        let e = s.energy[idx] + glow * g
+                        if e > 3.0 { e = 3.0 }
+                        s.energy[idx] = e
+                    }
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+fn add_drop(mut s: Sim, x: f32, y: f32, z: f32, vy: f32, radius: f32, mode: f32) {
+    if s.drop_count >= MAX_DROPS { return }
+    let i = s.drop_count
+    let seed = rand01(mut s)
+    s.drop_x[i] = x
+    s.drop_y[i] = y
+    s.drop_z[i] = z
+    s.drop_vy[i] = vy
+    s.drop_r[i] = radius
+    s.drop_seed[i] = seed
+    s.drop_mode[i] = mode
+    s.drop_count = i + 1
+    s.total_spawned += 1
+}
+
+fn spawn_ambient(mut s: Sim) {
+    let u = rand01(mut s)
+    let radius = 0.040 + 0.060 * u * u
+    let angle = rand01(mut s) * TAU
+    let dist = POOL_R * 0.94 * rand01(mut s).sqrt()
+    let x = angle.cos() * dist
+    let z = angle.sin() * dist
+    let y = 5.8 + rand01(mut s) * 2.4
+    let vy = -(0.3 + rand01(mut s) * 2.0)
+    add_drop(mut s, x, y, z, vy, radius, 0.0)
+}
+
+fn remove_drop(mut s: Sim, idx: u32) {
+    let last = s.drop_count - 1
+    if idx != last {
+        s.drop_x[idx] = s.drop_x[last]
+        s.drop_y[idx] = s.drop_y[last]
+        s.drop_z[idx] = s.drop_z[last]
+        s.drop_vy[idx] = s.drop_vy[last]
+        s.drop_r[idx] = s.drop_r[last]
+        s.drop_seed[idx] = s.drop_seed[last]
+        s.drop_mode[idx] = s.drop_mode[last]
+    }
+    s.drop_count = last
+}
+
+fn emit_splash(mut s: Sim, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, size: f32, flag: f32) {
+    if s.splash_count >= MAX_SPLASH { return }
+    let i = s.splash_count
+    let life = (vy + (vy * vy + 2.0 * SPLASH_G * y).sqrt()) / SPLASH_G
+    s.splash_x[i] = x
+    s.splash_y[i] = y
+    s.splash_z[i] = z
+    s.splash_vx[i] = vx
+    s.splash_vy[i] = vy
+    s.splash_vz[i] = vz
+    s.splash_size[i] = size
+    s.splash_age[i] = 0.0
+    s.splash_life[i] = if life > 0.05 { life } else { 0.05 }
+    s.splash_flag[i] = flag
+    s.splash_count = i + 1
+}
+
+fn remove_splash(mut s: Sim, idx: u32) {
+    let last = s.splash_count - 1
+    if idx != last {
+        s.splash_x[idx] = s.splash_x[last]
+        s.splash_y[idx] = s.splash_y[last]
+        s.splash_z[idx] = s.splash_z[last]
+        s.splash_vx[idx] = s.splash_vx[last]
+        s.splash_vy[idx] = s.splash_vy[last]
+        s.splash_vz[idx] = s.splash_vz[last]
+        s.splash_size[idx] = s.splash_size[last]
+        s.splash_age[idx] = s.splash_age[last]
+        s.splash_life[idx] = s.splash_life[last]
+        s.splash_flag[idx] = s.splash_flag[last]
+    }
+    s.splash_count = last
+}
+
+/// A short-lived crown film: a thin ring of liquid thrown up and out by an impact.
+fn emit_crown(mut s: Sim, x: f32, z: f32, radius: f32, height: f32, life: f32, mode: f32) {
+    if s.crown_count >= MAX_CROWNS { return }
+    let i = s.crown_count
+    s.crown_x[i] = x
+    s.crown_z[i] = z
+    s.crown_age[i] = 0.0
+    s.crown_life[i] = life
+    s.crown_r[i] = radius
+    s.crown_h[i] = height
+    s.crown_seed[i] = rand01(mut s)
+    s.crown_mode[i] = mode
+    s.crown_count = i + 1
+}
+
+fn remove_crown(mut s: Sim, idx: u32) {
+    let last = s.crown_count - 1
+    if idx != last {
+        s.crown_x[idx] = s.crown_x[last]
+        s.crown_z[idx] = s.crown_z[last]
+        s.crown_age[idx] = s.crown_age[last]
+        s.crown_life[idx] = s.crown_life[last]
+        s.crown_r[idx] = s.crown_r[last]
+        s.crown_h[idx] = s.crown_h[last]
+        s.crown_seed[idx] = s.crown_seed[last]
+        s.crown_mode[idx] = s.crown_mode[last]
+    }
+    s.crown_count = last
+}
+
+/// A Worthington jet: the rebound column that rises from the collapsing crater.
+fn emit_jet(mut s: Sim, x: f32, z: f32, radius: f32, height: f32, life: f32, mode: f32) {
+    if s.jet_count >= MAX_JETS { return }
+    let i = s.jet_count
+    s.jet_x[i] = x
+    s.jet_z[i] = z
+    s.jet_age[i] = 0.0
+    s.jet_life[i] = life
+    s.jet_r[i] = radius
+    s.jet_h[i] = height
+    s.jet_seed[i] = rand01(mut s)
+    s.jet_mode[i] = mode
+    s.jet_count = i + 1
+}
+
+fn remove_jet(mut s: Sim, idx: u32) {
+    let last = s.jet_count - 1
+    if idx != last {
+        s.jet_x[idx] = s.jet_x[last]
+        s.jet_z[idx] = s.jet_z[last]
+        s.jet_age[idx] = s.jet_age[last]
+        s.jet_life[idx] = s.jet_life[last]
+        s.jet_r[idx] = s.jet_r[last]
+        s.jet_h[idx] = s.jet_h[last]
+        s.jet_seed[idx] = s.jet_seed[last]
+        s.jet_mode[idx] = s.jet_mode[last]
+    }
+    s.jet_count = last
+}
+
+fn impact(mut s: Sim, x: f32, z: f32, power: f32, manual: bool) {
+    let p = clampf(power, 0.0, 1.0)
+    if manual {
+        add_ripple(mut s, x, z, 0.150, 4.2, 1.5)
+    } else {
+        add_ripple(mut s, x, z, 0.022 + 0.042 * p, 1.55 + 0.95 * p, 0.20 + 0.38 * p)
+    }
+
+    // Crown ring: droplets thrown up and outward from the rim of the impact.
+    let crown: u32 = if manual { 46 } else { 2 + (rand01(mut s) * 3.0).to_u32() }
+    let base_r = if manual { 0.17 } else { 0.032 + 0.028 * p }
+    let spread = if manual { 0.12 } else { 0.05 }
+    let k: u32 = 0
+    while k < crown {
+        let a = (k.to_f32() / crown.to_f32()) * TAU + (rand01(mut s) - 0.5) * 0.4
+        let ring = base_r + rand01(mut s) * spread
+        let ox = a.cos()
+        let oz = a.sin()
+        let radial = if manual {
+            1.15 + rand01(mut s) * 1.8
+        } else {
+            0.45 + rand01(mut s) * (0.85 + 0.7 * p)
+        }
+        let up = if manual {
+            2.3 + rand01(mut s) * 2.2
+        } else {
+            1.3 + rand01(mut s) * (1.45 + 1.0 * p)
+        }
+        let size = if manual {
+            0.028 + rand01(mut s) * 0.038
+        } else {
+            0.020 + rand01(mut s) * 0.025 + 0.011 * p
+        }
+        let flag = if manual { 1.0 } else if k % 3 == 0 { 1.0 } else { 0.0 }
+        emit_splash(
+            mut s,
+            x + ox * ring,
+            0.035 + rand01(mut s) * 0.025,
+            z + oz * ring,
+            ox * radial,
+            up,
+            oz * radial,
+            size,
+            flag,
+        )
+        k += 1
+    }
+
+    // Central jets: taller fat droplets that punch straight up.
+    let jets: u32 = if manual { 12 } else if p > 0.52 { 1 } else { 0 }
+    let j: u32 = 0
+    while j < jets {
+        let a = rand01(mut s) * TAU
+        let ring = rand01(mut s) * 0.035
+        let out = if manual { 0.25 + rand01(mut s) * 0.55 } else { 0.18 }
+        let up = if manual { 3.0 + rand01(mut s) * 1.8 } else { 2.5 + rand01(mut s) * 1.4 }
+        let size = if manual { 0.040 + rand01(mut s) * 0.036 } else { 0.028 + rand01(mut s) * 0.018 }
+        emit_splash(
+            mut s,
+            x + a.cos() * ring,
+            0.05,
+            z + a.sin() * ring,
+            a.cos() * out,
+            up,
+            a.sin() * out,
+            size,
+            1.0,
+        )
+        j += 1
+    }
+
+    // Fine mist: very small, hot droplets that give each impact a bright sparkle.
+    let mist: u32 = if manual { 16 } else { 1 }
+    let m: u32 = 0
+    while m < mist {
+        let a = rand01(mut s) * TAU
+        let sp = if manual { 1.7 + rand01(mut s) * 1.9 } else { 0.9 + rand01(mut s) * 1.2 }
+        let up = if manual { 3.4 + rand01(mut s) * 2.2 } else { 2.2 + rand01(mut s) * 1.4 }
+        emit_splash(
+            mut s,
+            x + a.cos() * 0.05,
+            0.06,
+            z + a.sin() * 0.05,
+            a.cos() * sp,
+            up,
+            a.sin() * sp,
+            if manual { 0.013 + rand01(mut s) * 0.013 } else { 0.012 + rand01(mut s) * 0.012 },
+            0.0,
+        )
+        m += 1
+    }
+
+    // Crown film + rebound column. Every drop lifts a thin ring of liquid;
+    // heavier drops (and every manual drop) also punch up a Worthington jet.
+    if manual {
+        emit_crown(mut s, x, z, 0.48, 0.58, 0.68, 1.0)
+        emit_jet(mut s, x, z, 0.075, 1.05, 1.05, 1.0)
+    } else {
+        let jitterR = rand01(mut s)
+        let jitterH = rand01(mut s)
+        let cr = 0.078 + 0.090 * p + 0.025 * jitterR
+        let ch = 0.100 + 0.200 * p + 0.030 * jitterH
+        let cl = 0.26 + 0.18 * p
+        emit_crown(mut s, x, z, cr, ch, cl, 0.0)
+        if p > 0.52 {
+            let jr = 0.014 + 0.022 * p
+            let jh = 0.17 + 0.36 * p + 0.05 * rand01(mut s)
+            let jl = 0.28 + 0.18 * p
+            emit_jet(mut s, x, z, jr, jh, jl, 0.0)
+        }
+    }
+
+    s.total_impacts += 1
+    if manual {
+        s.manual_hits += 1
+    }
+}
+
+fn step_waves(mut s: Sim, energy_decay: f32) {
+    let cur = s.phase.to_u64() * CELLS
+    let oth = (1 - s.phase.to_u64()) * CELLS
+    let y = 1
+    while y < GRID - 1 {
+        let row = y * GRID
+        let x = 1
+        while x < GRID - 1 {
+            let i = row + x
+            let c = s.wave[cur + i]
+            let lap = s.wave[cur + i - 1] + s.wave[cur + i + 1]
+                + s.wave[cur + i - GRID] + s.wave[cur + i + GRID] - 4.0 * c
+            let nv = (2.0 * c - s.wave[oth + i] + WAVE_C2 * lap) * WAVE_DAMP
+            if nv > 2.0 {
+                nv = 2.0
+            } else if nv < -2.0 {
+                nv = -2.0
+            }
+            s.wave[oth + i] = nv
+            let e = s.energy[i] * energy_decay
+            s.energy[i] = if e < 0.0004 { 0.0 } else { e }
+            x += 1
+        }
+        y += 1
+    }
+    s.phase = 1 - s.phase
+}
+
+@export("sim_state_size")
+pub fn sim_state_size() -> u32 {
+    std.mem.size_of<Sim>().to_u32()
+}
+
+@export("sim_init")
+pub fn sim_init(mut s: Sim, seed: u32) {
+    let x = seed.to_u64() ^ 0x9E3779B97F4A7C15
+    if x == 0 {
+        x = 0x2545F4914F6CDD1D
+    }
+    s.rng = x
+    s.phase = 0
+    s.rate_index = 1
+    s.rate_dpm = 10000.0
+    s.spawn_acc = 0.0
+    s.time = 0.0
+    s.pad0 = 0.0
+    s.drop_count = 0
+    s.splash_count = 0
+    s.crown_count = 0
+    s.jet_count = 0
+    s.total_spawned = 0
+    s.total_impacts = 0
+    s.manual_hits = 0
+    let i = 0
+    while i < CELLS {
+        s.wave[i] = 0.0
+        s.wave[CELLS + i] = 0.0
+        s.energy[i] = 0.0
+        i += 1
+    }
+}
+
+@export("sim_set_rate")
+pub fn sim_set_rate(mut s: Sim, rate_index: u32) {
+    let idx = if rate_index > 2 { 2 } else { rate_index }
+    s.rate_index = idx
+    s.rate_dpm = rate_for_index(idx).to_f32()
+}
+
+/// Queue a manual drop above (x, z). `power` scales its radius (1.0 is a heavy click drop).
+@export("sim_spawn")
+pub fn sim_spawn(mut s: Sim, x: f32, z: f32, power: f32) {
+    let px = x
+    let pz = z
+    let limit = POOL_R * 0.94
+    let dist = (px * px + pz * pz).sqrt()
+    if dist > limit {
+        let k = limit / dist
+        px *= k
+        pz *= k
+    }
+    let pw = clampf(power, 0.4, 2.0)
+    let radius = 0.105 + 0.055 * pw
+    add_drop(mut s, px, 4.3 + rand01(mut s) * 0.5, pz, -2.1, radius, 1.0)
+}
+
+@export("sim_step")
+pub fn sim_step(
+    mut s: Sim,
+    dt_in: f32,
+    mut tex: [f32],
+    mut drops_out: [f32],
+    mut splash_out: [f32],
+    mut crowns_out: [f32],
+    mut jets_out: [f32],
+    mut telemetry: [f32],
+) {
+    let dt = clampf(dt_in, 0.0005, 0.05)
+    s.time += dt
+
+    // ---- Ambient drop emission (fractional accumulator gives the exact rate) ----
+    s.spawn_acc += s.rate_dpm * dt / 60.0
+    let to_spawn = s.spawn_acc.floor().to_u32()
+    s.spawn_acc -= to_spawn.to_f32()
+    while to_spawn > 0 {
+        spawn_ambient(mut s)
+        to_spawn -= 1
+    }
+
+    // ---- Falling drops ----
+    let i: u32 = 0
+    while i < s.drop_count {
+        let vy = s.drop_vy[i] - GRAVITY * dt
+        let y = s.drop_y[i] + vy * dt
+        let rr = s.drop_r[i]
+        if y <= rr * 0.3 {
+            let x = s.drop_x[i]
+            let z = s.drop_z[i]
+            let mode = s.drop_mode[i]
+            let p = clampf((rr - 0.04) / 0.06, 0.0, 1.0)
+            impact(mut s, x, z, p, mode > 0.5)
+            remove_drop(mut s, i)
+        } else {
+            s.drop_y[i] = y
+            s.drop_vy[i] = vy
+            i += 1
+        }
+    }
+
+    // ---- Splash droplets ----
+    i = 0
+    while i < s.splash_count {
+        let age = s.splash_age[i] + dt / s.splash_life[i]
+        let vy = s.splash_vy[i] - SPLASH_G * dt
+        let y = s.splash_y[i] + vy * dt
+        let x = s.splash_x[i] + s.splash_vx[i] * dt
+        let z = s.splash_z[i] + s.splash_vz[i] * dt
+        if y <= 0.0 || age >= 1.0 {
+            if y <= 0.0 && s.splash_flag[i] > 0.5 {
+                let sz = s.splash_size[i]
+                add_ripple(mut s, x, z, 0.004 + sz * 0.13, 0.75 + sz * 9.0, 0.06 + sz * 1.4)
+            }
+            remove_splash(mut s, i)
+        } else {
+            s.splash_y[i] = y
+            s.splash_vy[i] = vy
+            s.splash_x[i] = x
+            s.splash_z[i] = z
+            s.splash_age[i] = age
+            i += 1
+        }
+    }
+
+    // ---- Crown films + rebound jets (lifetime only; the GPU animates the shape) ----
+    i = 0
+    while i < s.crown_count {
+        let age = s.crown_age[i] + dt
+        if age >= s.crown_life[i] {
+            remove_crown(mut s, i)
+        } else {
+            s.crown_age[i] = age
+            i += 1
+        }
+    }
+    i = 0
+    while i < s.jet_count {
+        let age = s.jet_age[i] + dt
+        if age >= s.jet_life[i] {
+            remove_jet(mut s, i)
+        } else {
+            s.jet_age[i] = age
+            i += 1
+        }
+    }
+
+    // ---- Liquid waves + impact glow ----
+    let energy_decay = (-dt * 3.1).exp()
+    step_waves(mut s, energy_decay)
+
+    // ---- Pack GPU buffers ----
+    let cur = s.phase.to_u64() * CELLS
+    let t = 0
+    while t < CELLS {
+        if t * TEX_STRIDE + 1 < tex.len() {
+            tex[t * TEX_STRIDE] = s.wave[cur + t]
+            tex[t * TEX_STRIDE + 1] = s.energy[t]
+        }
+        t += 1
+    }
+
+    i = 0
+    while i < s.drop_count {
+        let base = i.to_u64() * DROP_STRIDE
+        if base + 7 < drops_out.len() {
+            let x = s.drop_x[i]
+            let y = s.drop_y[i]
+            let z = s.drop_z[i]
+            let r = s.drop_r[i]
+            let mode = s.drop_mode[i]
+            let vy = s.drop_vy[i]
+            let stretch = 1.0 + (-vy) * 0.115 + mode * 0.35
+            if stretch > 3.3 { stretch = 3.3 }
+            drops_out[base] = x
+            drops_out[base + 1] = y
+            drops_out[base + 2] = z
+            drops_out[base + 3] = r
+            drops_out[base + 4] = stretch
+            drops_out[base + 5] = s.drop_seed[i]
+            drops_out[base + 6] = mode
+            drops_out[base + 7] = vy
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < s.splash_count {
+        let base = i.to_u64() * SPLASH_STRIDE
+        if base + 7 < splash_out.len() {
+            splash_out[base] = s.splash_x[i]
+            splash_out[base + 1] = s.splash_y[i]
+            splash_out[base + 2] = s.splash_z[i]
+            splash_out[base + 3] = s.splash_size[i]
+            splash_out[base + 4] = s.splash_age[i]
+            splash_out[base + 5] = s.splash_vx[i]
+            splash_out[base + 6] = s.splash_vy[i]
+            splash_out[base + 7] = s.splash_vz[i]
+        }
+        i += 1
+    }
+
+    // crowns / jets: [x, z, normalised_age, radius, height, seed, mode, 0]
+    i = 0
+    while i < s.crown_count {
+        let base = i.to_u64() * CROWN_STRIDE
+        if base + 7 < crowns_out.len() {
+            crowns_out[base] = s.crown_x[i]
+            crowns_out[base + 1] = s.crown_z[i]
+            crowns_out[base + 2] = clampf(s.crown_age[i] / s.crown_life[i], 0.0, 1.0)
+            crowns_out[base + 3] = s.crown_r[i]
+            crowns_out[base + 4] = s.crown_h[i]
+            crowns_out[base + 5] = s.crown_seed[i]
+            crowns_out[base + 6] = s.crown_mode[i]
+            crowns_out[base + 7] = 0.0
+        }
+        i += 1
+    }
+    i = 0
+    while i < s.jet_count {
+        let base = i.to_u64() * JET_STRIDE
+        if base + 7 < jets_out.len() {
+            jets_out[base] = s.jet_x[i]
+            jets_out[base + 1] = s.jet_z[i]
+            jets_out[base + 2] = clampf(s.jet_age[i] / s.jet_life[i], 0.0, 1.0)
+            jets_out[base + 3] = s.jet_r[i]
+            jets_out[base + 4] = s.jet_h[i]
+            jets_out[base + 5] = s.jet_seed[i]
+            jets_out[base + 6] = s.jet_mode[i]
+            jets_out[base + 7] = 0.0
+        }
+        i += 1
+    }
+
+    if telemetry.len() >= 8 {
+        telemetry[0] = s.drop_count.to_f32()
+        telemetry[1] = s.splash_count.to_f32()
+        telemetry[2] = s.total_spawned.to_f32()
+        telemetry[3] = s.total_impacts.to_f32()
+        telemetry[4] = s.manual_hits.to_f32()
+        telemetry[5] = s.rate_dpm
+        telemetry[6] = s.time
+        telemetry[7] = s.drop_count.to_f32()
+    }
+    if telemetry.len() >= 10 {
+        telemetry[8] = s.crown_count.to_f32()
+        telemetry[9] = s.jet_count.to_f32()
+    }
+}
+
+// Wasm entry point: there is no `main` to run in the browser, the host calls the exports above.
+pub fn main() -> u8 {
+    0
+}
+
+test "rate choices map to drops per minute" {
+    assert rate_for_index(0) == 1000
+    assert rate_for_index(1) == 10000
+    assert rate_for_index(2) == 25000
+    assert rate_for_index(99) == 10000
+}
+
+test "clamp stays inside bounds" {
+    assert clampf(-1.0, 0.0, 1.0) == 0.0
+    assert clampf(0.4, 0.0, 1.0) == 0.4
+    assert clampf(3.0, 0.0, 1.0) == 1.0
+}
